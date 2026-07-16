@@ -1,0 +1,44 @@
+#!/usr/bin/env python3
+"""Serves state.json on 127.0.0.1:8765 with CORS for the ND75 status page.
+
+The page (nd75-status.html, "Auto" checkbox) polls http://localhost:8765/state.json
+every 5s; Claude Code hooks write the file via set_state.sh. Exits silently if the
+port is already taken (cron keepalive calls this every minute).
+"""
+import http.server
+import os
+import sys
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+PORT = 8765
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path.split('?')[0] != '/state.json':
+            self.send_response(404)
+            self.end_headers()
+            return
+        try:
+            with open(os.path.join(ROOT, 'state.json'), 'rb') as f:
+                body = f.read()
+        except OSError:
+            body = b'{"state":"bored","task":""}'
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/json')
+        self.send_header('Access-Control-Allow-Origin', '*')
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+
+if __name__ == '__main__':
+    try:
+        server = http.server.HTTPServer(('127.0.0.1', PORT), Handler)
+    except OSError:
+        sys.exit(0)   # already running
+    server.serve_forever()

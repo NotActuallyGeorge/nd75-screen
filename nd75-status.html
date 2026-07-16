@@ -216,7 +216,7 @@ function baseCard(g, w, h, accent, glyph, title, task, hint) {
 
 const STATE_FRAMES = {
   working: task => ({
-    delay: 15,   // centiseconds per frame
+    delay: 40,   // centiseconds per frame — calm ~3s pulse cycle, not frantic
     frames: SPIN.map((glyph, i) => frameCanvas((g, w, h) =>
       baseCard(g, w, h, ORANGE, glyph, 'Working' + '.'.repeat(1 + i % 3), task, 'esc to interrupt'))),
   }),
