@@ -122,7 +122,10 @@ async function connect(interactive) {
   if (!ctrlDev.opened) await ctrlDev.open();
   if (!screenDev.opened) await screenDev.open();
   log(`connected: ctrl(page 0x${CTRL_PAGE.toString(16)}) + screen(page 0x${SCREEN_PAGE.toString(16)})`);
-  await initDevice();
+  if (!ctrlDev.__inited) {          // arming is once-per-session; re-arming wedges the firmware
+    await initDevice();
+    ctrlDev.__inited = true;
+  }
   setStatus('Connected. Pick a state and push.', 'ok');
   return true;
 }
@@ -271,22 +274,26 @@ async function push() {
     const chunks = buildChunks(frame);
     log(`push: ${frame.length} B → ${chunks.length} chunks`);
 
-    // 04 18 = begin-transaction; firmware watchdog-resets if 04 72 arrives without it
-    const prep = new Uint8Array(64);
-    prep[0] = 0x04; prep[1] = 0x18;
-    await ctrlDev.sendFeatureReport(0, prep);
-    await sleep(5);
-    const prepResp = await ctrlDev.receiveFeatureReport(0);
-    log('04 18 resp: ' + hex(new Uint8Array(prepResp.buffer)));
-
+    // 04 18 begin-transaction, then 04 72 transfer-start. Working capture shows byte[3]=1
+    // (ready) in the 04 72 response; on 0 the firmware silently discards all chunks.
+    await ctrlCmd(0x18, 0, 5);
     const start = new Uint8Array(64);
     start[0] = 0x04; start[1] = 0x72; start[2] = 0x02;
     start[8] = chunks.length & 0xFF; start[9] = chunks.length >> 8;
-    await sleep(5);
-    await ctrlDev.sendFeatureReport(0, start);
-    await sleep(5);
-    const resp = await ctrlDev.receiveFeatureReport(0);
-    log('04 72 resp: ' + hex(new Uint8Array(resp.buffer)));
+    let ready = false;
+    for (let attempt = 0; attempt < 3 && !ready; attempt++) {
+      await sleep(5);
+      await ctrlDev.sendFeatureReport(0, start);
+      await sleep(5);
+      const resp = new Uint8Array((await ctrlDev.receiveFeatureReport(0)).buffer);
+      log('04 72 resp: ' + hex(resp));
+      if (resp[3] === 1) { ready = true; break; }
+      log(`device not ready (status ${resp[3]}) — re-arming with 04 f0, attempt ${attempt + 1}`);
+      await ctrlCmd(0xF0, 0, 10);
+      await sleep(200);
+      await ctrlCmd(0x18, 0, 5);
+    }
+    if (!ready) throw new Error('keyboard refused transfer (status 0) — unplug/replug USB-C and retry');
 
     await new Promise((resolve, reject) => {
       let idx = 0;
