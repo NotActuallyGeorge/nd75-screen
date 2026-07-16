@@ -17,6 +17,21 @@ The official configurator is a WebHID app — everything below was lifted from i
 - Max 60 frames per animation (`b.length > 60` → error in configurator), 5 MB source GIF cap
 - Uploaded image persists across power cycles ⇒ writes go to flash. **No RAM/live-framebuffer command found in the configurator** — treat every upload as a flash write.
 
+## Connect sequence (REQUIRED before uploads — captured 2026-07-16 from a working official upload)
+
+After opening both interfaces, on **control**:
+1. `04 18` → recv (ack `04 18 00 01`)
+2. `04 10` with byte[8]=9 → recv (~10 ms)
+3. ~100 ms pause, `04 18` → recv, `04 26` byte[8]=9 → recv
+4. `04 05` byte[8]=2 → recv, recv **again** (second read = device info; fw version at bytes [8],[9])
+5. `04 02` (end transaction, no read)
+6. **`04 f0` → recv** — arms the screen interface for bulk transfer.
+   **Without 04 f0 the firmware watchdog-resets (brief USB disconnect) on the first 4096-byte chunk.**
+
+A correct upload causes **no disconnect at all** (verified: 16 chunks, 16 ACKs, ~160–300 ms per
+chunk ACK — flash-write pacing — ~3 s total for a single frame). Screen-interface ACK payload is
+`01 5a 02 00...` (64 B input report). Final `04 02` end command is acked `04 02 00 01`.
+
 ## Upload sequence (image/GIF)
 
 1. Encode each frame: canvas `getImageData` (RGBA) → **RGB565 little-endian** (confirmed from

@@ -122,8 +122,43 @@ async function connect(interactive) {
   if (!ctrlDev.opened) await ctrlDev.open();
   if (!screenDev.opened) await screenDev.open();
   log(`connected: ctrl(page 0x${CTRL_PAGE.toString(16)}) + screen(page 0x${SCREEN_PAGE.toString(16)})`);
+  await initDevice();
   setStatus('Connected. Pick a state and push.', 'ok');
   return true;
+}
+
+async function ctrlCmd(b1, b8 = 0, wait = 10) {
+  const r = new Uint8Array(64);
+  r[0] = 0x04; r[1] = b1; if (b8) r[8] = b8;
+  await ctrlDev.sendFeatureReport(0, r);
+  await sleep(wait);
+  const resp = new Uint8Array((await ctrlDev.receiveFeatureReport(0)).buffer);
+  log(`04 ${b1.toString(16).padStart(2, '0')} resp: ` + hex(resp));
+  return resp;
+}
+
+// Replicates the official configurator's connect sequence (captured from working upload).
+// The 04 f0 at the end arms the screen interface — without it the firmware
+// watchdog-resets when bulk data arrives.
+async function initDevice() {
+  await ctrlCmd(0x18, 0, 5);
+  await ctrlCmd(0x10, 9, 10);
+  await sleep(100);
+  await ctrlCmd(0x18, 0, 5);
+  await ctrlCmd(0x26, 9, 5);
+  const r5 = new Uint8Array(64);
+  r5[0] = 0x04; r5[1] = 0x05; r5[8] = 2;
+  await ctrlDev.sendFeatureReport(0, r5);
+  await sleep(10);
+  await ctrlDev.receiveFeatureReport(0);
+  await sleep(10);
+  const info = new Uint8Array((await ctrlDev.receiveFeatureReport(0)).buffer);
+  log('04 05 device info: ' + hex(info) + ` (fw V${info[9] * 10 + info[8]})`);
+  const end = new Uint8Array(64);
+  end[0] = 0x04; end[1] = 0x02;
+  await ctrlDev.sendFeatureReport(0, end);
+  await sleep(10);
+  await ctrlCmd(0xF0, 0, 10);   // arm screen transfer mode
 }
 
 // ---------- rendering ----------
