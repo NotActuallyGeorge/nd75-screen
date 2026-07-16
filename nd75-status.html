@@ -19,39 +19,40 @@
   button:disabled { opacity:.45; cursor:default; }
   #connectBtn { background:#2b4a7a; border-color:#3d6cb3; font-weight:600; }
   .staterow { display:flex; gap:8px; flex-wrap:wrap; }
-  .staterow button { flex:1; min-width:100px; font-weight:600; }
-  .b-working { border-color:#2e7d46 !important; } .b-working:hover { background:#1f3b2a !important; }
-  .b-waiting { border-color:#b58a2c !important; } .b-waiting:hover { background:#3d330f !important; }
-  .b-done    { border-color:#3d6cb3 !important; } .b-done:hover    { background:#22304a !important; }
-  .b-off     { border-color:#555   !important; }
+  .staterow button { flex:1; min-width:96px; font-weight:600; }
+  .b-working { border-color:#d97757 !important; } .b-working:hover { background:#3a2a22 !important; }
+  .b-waiting { border-color:#e2a33d !important; } .b-waiting:hover { background:#3d330f !important; }
+  .b-done    { border-color:#6fbf8f !important; } .b-done:hover    { background:#1f3b2a !important; }
+  .b-bored   { border-color:#8a9199 !important; } .b-bored:hover   { background:#2a2f36 !important; }
   input[type=text] { font:inherit; width:100%; padding:9px 12px; border-radius:8px;
                      border:1px solid #3a4048; background:#12151a; color:#e8eaed; }
   label { font-size:13px; color:#9aa0a6; }
   select { font:inherit; background:#242a31; color:#e8eaed; border:1px solid #3a4048;
            border-radius:6px; padding:5px 8px; }
-  .row { display:flex; gap:10px; align-items:center; }
+  .row { display:flex; gap:14px; align-items:center; flex-wrap:wrap; }
   #status { font-size:13px; padding:8px 12px; border-radius:8px; background:#12151a; color:#9aa0a6; }
   #status.err { color:#f28b82; } #status.ok { color:#81c995; }
   #bar { height:6px; background:#12151a; border-radius:3px; overflow:hidden; }
-  #barFill { height:100%; width:0%; background:#3d6cb3; transition:width .1s; }
+  #barFill { height:100%; width:0%; background:#d97757; transition:width .1s; }
   #preview { image-rendering: pixelated; border:1px solid #2a2f36; border-radius:6px; background:#000; }
   #log { font:12px/1.5 ui-monospace, monospace; background:#0b0d10; border-radius:8px; padding:10px;
-         height:180px; overflow-y:auto; white-space:pre-wrap; color:#8a9199; }
+         height:170px; overflow-y:auto; white-space:pre-wrap; color:#8a9199; }
   details summary { cursor:pointer; color:#9aa0a6; font-size:13px; }
 </style>
 </head>
 <body>
 <h1>ND75 Status Screen</h1>
-<div class="sub">Pushes a status card to the Chilkey ND75 LCD over WebHID. Keyboard must be wired via USB-C.</div>
+<div class="sub">Claude Code agent status on the Chilkey ND75 LCD, over WebHID. Keyboard must be wired via USB-C.</div>
 
 <div class="wrap">
   <div class="panel controls">
     <button id="connectBtn">🔌 Connect keyboard</button>
 
     <div class="staterow">
-      <button class="b-working" data-state="working">● Working</button>
-      <button class="b-waiting" data-state="waiting">⏸ Needs input</button>
-      <button class="b-done"    data-state="done">✔ Done</button>
+      <button class="b-working" data-state="working">✳ Working</button>
+      <button class="b-waiting" data-state="waiting">❯ Needs input</button>
+      <button class="b-done"    data-state="done">⏺ Done</button>
+      <button class="b-bored"   data-state="bored">· Bored</button>
     </div>
 
     <div>
@@ -65,7 +66,8 @@
         <option value="0">0°</option><option value="90">90°</option>
         <option value="180">180°</option><option value="270">270°</option>
       </select></label>
-      <label>Or push an image <input type="file" id="imgFile" accept="image/*"></label>
+      <label>Push image/GIF <input type="file" id="imgFile" accept="image/*"></label>
+      <label><input type="checkbox" id="autoPoll"> Auto (poll localhost:8765)</label>
     </div>
 
     <div id="bar"><div id="barFill"></div></div>
@@ -83,10 +85,14 @@
 'use strict';
 const VID = 0x36B5, PID = 0x2BA7;            // Chilkey ND75
 const CTRL_PAGE = 0xFF13, SCREEN_PAGE = 0xFF68;
-const W = 135, H = 240, FRAME_BYTES = W * H * 2;
-const CHUNK = 4096, DEBOUNCE_MS = 30000;
+const W = 135, H = 240, CHUNK = 4096, DEBOUNCE_MS = 30000;
+const MAX_FRAMES = 24;                        // firmware cap is 60; keep uploads under ~1 min
+const ORANGE = '#d97757', BG = '#1a1917', FG = '#e8e6e3', DIM = '#7d7a75';
+const SPIN = ['·', '✢', '✳', '✶', '✻', '✶', '✳', '✢'];   // Claude Code thinking glyphs
 
 let ctrlDev = null, screenDev = null, lastPush = 0, busy = false;
+let currentState = 'working';
+let pendingFrames = [], pendingDelays = [], previewTimer = null;
 
 const $ = id => document.getElementById(id);
 const cv = $('preview'), ctx = cv.getContext('2d', { willReadFrequently: true });
@@ -109,6 +115,7 @@ function claimInterfaces(devices) {
 }
 
 async function connect(interactive) {
+  if (ctrlDev && screenDev && ctrlDev.opened && screenDev.opened) return true;
   ctrlDev = screenDev = null;
   let devs = await navigator.hid.getDevices();
   if (!claimInterfaces(devs) && interactive) {
@@ -164,16 +171,9 @@ async function initDevice() {
   await ctrlCmd(0xF0, 0, 10);   // arm screen transfer mode
 }
 
-// ---------- rendering ----------
-const STATES = {
-  working: { color: '#34a853', icon: '●', label: 'WORKING' },
-  waiting: { color: '#fbbc05', icon: '⏸', label: 'NEEDS YOU' },
-  done:    { color: '#4285f4', icon: '✔', label: 'DONE' },
-};
-let currentState = 'working';
-
+// ---------- frame rendering ----------
 function wrapText(c, text, maxW) {
-  const words = text.split(/\s+/), lines = [];
+  const words = String(text).split(/\s+/).filter(Boolean), lines = [];
   let line = '';
   for (const w of words) {
     const t = line ? line + ' ' + w : w;
@@ -181,62 +181,111 @@ function wrapText(c, text, maxW) {
     else line = t;
   }
   if (line) lines.push(line);
-  return lines.slice(0, 5);
+  return lines.slice(0, 4);
 }
 
-function renderCard(state, task) {
-  const s = STATES[state];
+// Renders via draw(g, w, h) at the rotation-corrected size, returns 135x240 ImageData.
+function frameCanvas(draw) {
   const rot = parseInt($('rot').value, 10);
   const flip = rot === 90 || rot === 270;
   const c = document.createElement('canvas');
   c.width = flip ? H : W; c.height = flip ? W : H;
-  const g = c.getContext('2d');
+  draw(c.getContext('2d'), c.width, c.height);
+  const out = document.createElement('canvas');
+  out.width = W; out.height = H;
+  const og = out.getContext('2d');
+  og.translate(W / 2, H / 2);
+  og.rotate(rot * Math.PI / 180);
+  og.drawImage(c, -c.width / 2, -c.height / 2);
+  return og.getImageData(0, 0, W, H);
+}
 
-  g.fillStyle = '#0c0f13'; g.fillRect(0, 0, c.width, c.height);
-  g.fillStyle = s.color; g.fillRect(0, 0, c.width, 8);
+function baseCard(g, w, h, accent, glyph, title, task, hint) {
+  g.fillStyle = BG; g.fillRect(0, 0, w, h);
   g.textAlign = 'center';
-  const cx = c.width / 2;
-  g.fillStyle = s.color;
-  g.font = 'bold 52px sans-serif';
-  g.fillText(s.icon, cx, c.height * 0.32);
-  g.font = 'bold 19px sans-serif';
-  g.fillText(s.label, cx, c.height * 0.32 + 34);
-  g.fillStyle = '#e8eaed';
-  g.font = '15px sans-serif';
-  const lines = wrapText(g, task || '', c.width - 14);
-  lines.forEach((ln, i) => g.fillText(ln, cx, c.height * 0.62 + i * 19));
-  g.fillStyle = '#9aa0a6'; g.font = '13px sans-serif';
-  g.fillText(new Date().toTimeString().slice(0, 5), cx, c.height - 10);
-
-  drawRotated(c, rot);
+  g.fillStyle = accent;
+  g.font = 'bold 46px ui-monospace, monospace';
+  g.fillText(glyph, w / 2, h * 0.30);
+  g.font = 'bold 16px ui-monospace, monospace';
+  g.fillText(title, w / 2, h * 0.30 + 34);
+  g.fillStyle = FG; g.font = '13px ui-monospace, monospace';
+  wrapText(g, task, w - 12).forEach((ln, k) => g.fillText(ln, w / 2, h * 0.58 + k * 17));
+  g.fillStyle = DIM; g.font = '11px ui-monospace, monospace';
+  g.fillText(hint, w / 2, h - 12);
 }
 
-function drawRotated(src, rot) {
-  ctx.save();
-  ctx.clearRect(0, 0, W, H);
-  ctx.translate(W / 2, H / 2);
-  ctx.rotate(rot * Math.PI / 180);
-  ctx.drawImage(src, -src.width / 2, -src.height / 2);
-  ctx.restore();
+const STATE_FRAMES = {
+  working: task => ({
+    delay: 15,   // centiseconds per frame
+    frames: SPIN.map((glyph, i) => frameCanvas((g, w, h) =>
+      baseCard(g, w, h, ORANGE, glyph, 'Working' + '.'.repeat(1 + i % 3), task, 'esc to interrupt'))),
+  }),
+  waiting: task => ({
+    delay: 45,
+    frames: [0, 1].map(b => frameCanvas((g, w, h) =>
+      baseCard(g, w, h, '#e2a33d', b ? '❯ █' : '❯', 'NEEDS YOU', task, 'waiting for input'))),
+  }),
+  done: task => ({
+    delay: 0,
+    frames: [frameCanvas((g, w, h) =>
+      baseCard(g, w, h, '#6fbf8f', '⏺', 'DONE', task, new Date().toTimeString().slice(0, 5)))],
+  }),
+  bored: task => ({
+    delay: 50,
+    frames: [0, 1].map(b => frameCanvas((g, w, h) =>
+      baseCard(g, w, h, '#8a9199', b ? '· █' : '·', 'bored.', task || 'feed me a task', 'ready when you are'))),
+  }),
+};
+
+function setPending(frames, delay) {
+  pendingFrames = frames;
+  pendingDelays = frames.map((_, i) => Array.isArray(delay) ? delay[i] : delay);
+  if (previewTimer) clearInterval(previewTimer);
+  let i = 0;
+  ctx.putImageData(frames[0], 0, 0);
+  if (frames.length > 1) {
+    const ms = Math.max(80, (pendingDelays[0] || 15) * 10);
+    previewTimer = setInterval(() => { i = (i + 1) % frames.length; ctx.putImageData(frames[i], 0, 0); }, ms);
+  }
 }
 
-function renderImageFile(file) {
-  const img = new Image();
-  img.onload = () => {
-    const rot = parseInt($('rot').value, 10);
-    const flip = rot === 90 || rot === 270;
-    const c = document.createElement('canvas');
-    c.width = flip ? H : W; c.height = flip ? W : H;
-    const g = c.getContext('2d');
-    g.fillStyle = '#000'; g.fillRect(0, 0, c.width, c.height);
-    const k = Math.min(c.width / img.width, c.height / img.height);
-    const dw = img.width * k, dh = img.height * k;
-    g.drawImage(img, (c.width - dw) / 2, (c.height - dh) / 2, dw, dh);
-    drawRotated(c, rot);
-    URL.revokeObjectURL(img.src);
-    push();
-  };
-  img.src = URL.createObjectURL(file);
+function renderState(state) {
+  currentState = state;
+  const { frames, delay } = STATE_FRAMES[state]($('task').value);
+  setPending(frames, delay);
+}
+
+async function framesFromFile(file) {
+  if (file.type === 'image/gif' && 'ImageDecoder' in window) {
+    const dec = new ImageDecoder({ data: await file.arrayBuffer(), type: 'image/gif' });
+    await dec.tracks.ready;
+    const count = Math.min(dec.tracks.selectedTrack.frameCount, MAX_FRAMES);
+    const frames = [], delays = [];
+    for (let i = 0; i < count; i++) {
+      const { image } = await dec.decode({ frameIndex: i });
+      frames.push(frameCanvas((g, w, h) => {
+        g.fillStyle = '#000'; g.fillRect(0, 0, w, h);
+        const k = Math.min(w / image.displayWidth, h / image.displayHeight);
+        g.drawImage(image, (w - image.displayWidth * k) / 2, (h - image.displayHeight * k) / 2,
+                    image.displayWidth * k, image.displayHeight * k);
+      }));
+      delays.push(Math.min(255, Math.max(3, Math.round((image.duration || 100000) / 10000))));
+      image.close();
+    }
+    return { frames, delays };
+  }
+  const img = await new Promise((res, rej) => {
+    const im = new Image();
+    im.onload = () => res(im); im.onerror = rej;
+    im.src = URL.createObjectURL(file);
+  });
+  const frame = frameCanvas((g, w, h) => {
+    g.fillStyle = '#000'; g.fillRect(0, 0, w, h);
+    const k = Math.min(w / img.width, h / img.height);
+    g.drawImage(img, (w - img.width * k) / 2, (h - img.height * k) / 2, img.width * k, img.height * k);
+  });
+  URL.revokeObjectURL(img.src);
+  return { frames: [frame], delays: [0] };
 }
 
 // ---------- protocol (see reference/protocol.md) ----------
@@ -250,29 +299,32 @@ function rgb565(rgba) {
   return out;
 }
 
-function buildChunks(frame) {
-  const n = Math.ceil((frame.length + 256) / CHUNK);
+function buildChunks(encFrames, delays) {
+  const total = encFrames.reduce((a, f) => a + f.length, 0) + 256;
+  const n = Math.ceil(total / CHUNK);
   const chunks = Array.from({ length: n }, () => new Uint8Array(CHUNK).fill(0xFF));
-  chunks[0][0] = 1;   // frame count
-  chunks[0][1] = 0;   // single-frame delay (configurator sends 0 for static images)
+  chunks[0][0] = encFrames.length;
+  encFrames.forEach((_, f) => { chunks[0][1 + f] = delays[f] || 0; });
   let ci = 0, off = 256;
-  for (let i = 0; i < frame.length; i++) {
-    chunks[ci][off++] = frame[i];
-    if (off === CHUNK) { off = 0; ci++; }
-  }
+  for (const enc of encFrames)
+    for (let i = 0; i < enc.length; i++) {
+      chunks[ci][off++] = enc[i];
+      if (off === CHUNK) { off = 0; ci++; }
+    }
   return chunks;
 }
 
 async function push() {
-  if (busy) return;
+  if (busy) return false;
   const wait = DEBOUNCE_MS - (Date.now() - lastPush);
-  if (wait > 0) { setStatus(`Flash-wear guard: wait ${Math.ceil(wait / 1000)}s`, 'err'); return; }
-  if (!ctrlDev && !(await connect(true))) return;
+  if (wait > 0) { setStatus(`Flash-wear guard: wait ${Math.ceil(wait / 1000)}s`, 'err'); return false; }
+  if (!(await connect(true))) return false;
   busy = true; $('pushBtn').disabled = true;
   try {
-    const frame = rgb565(ctx.getImageData(0, 0, W, H).data);
-    const chunks = buildChunks(frame);
-    log(`push: ${frame.length} B → ${chunks.length} chunks`);
+    const frames = pendingFrames.length ? pendingFrames : [ctx.getImageData(0, 0, W, H)];
+    const enc = frames.map(f => rgb565(f.data));
+    const chunks = buildChunks(enc, pendingDelays);
+    log(`push: ${frames.length} frame(s) → ${chunks.length} chunks (~${Math.max(3, Math.round(chunks.length * 0.22))}s)`);
 
     // 04 18 begin-transaction, then 04 72 transfer-start. Working capture shows byte[3]=1
     // (ready) in the 04 72 response; on 0 the firmware silently discards all chunks.
@@ -297,7 +349,7 @@ async function push() {
 
     await new Promise((resolve, reject) => {
       let idx = 0;
-      const timer = setTimeout(() => { screenDev.oninputreport = null; reject(new Error('ACK timeout')); }, 30000);
+      const timer = setTimeout(() => { screenDev.oninputreport = null; reject(new Error('ACK timeout')); }, 120000);
       screenDev.oninputreport = async () => {
         try {
           idx++;
@@ -321,13 +373,34 @@ async function push() {
     $('barFill').style.width = '100%';
     setStatus('Pushed ✔ ' + new Date().toLocaleTimeString(), 'ok');
     log('done');
+    return true;
   } catch (e) {
     setStatus('Failed: ' + e.message, 'err');
     log('ERROR: ' + e.message);
+    return false;
   } finally {
     busy = false; $('pushBtn').disabled = false;
     setTimeout(() => { $('barFill').style.width = '0%'; }, 1200);
   }
+}
+
+// ---------- auto mode: poll a local state server (Claude Code hooks write the file) ----------
+let lastApplied = '';
+async function pollLoop() {
+  if (!$('autoPoll').checked) return;
+  try {
+    const r = await fetch('http://localhost:8765/state.json', { cache: 'no-store' });
+    if (r.ok) {
+      const s = await r.json();
+      const key = s.state + '|' + (s.task || '');
+      if (STATE_FRAMES[s.state] && key !== lastApplied) {
+        $('task').value = s.task || '';
+        renderState(s.state);
+        if (await push()) lastApplied = key;
+      }
+    }
+  } catch (e) { /* server not running — quiet */ }
+  setTimeout(pollLoop, 5000);
 }
 
 // ---------- wiring ----------
@@ -343,19 +416,24 @@ if (navigator.hid) navigator.hid.ondisconnect = ev => {
     setStatus('Keyboard disconnected — reconnect and retry.', 'err');
   }
 };
-document.querySelectorAll('[data-state]').forEach(b => b.onclick = () => {
-  currentState = b.dataset.state;
-  renderCard(currentState, $('task').value);
+document.querySelectorAll('[data-state]').forEach(b => b.onclick = () => { renderState(b.dataset.state); push(); });
+$('pushBtn').onclick = () => { renderState(currentState); push(); };
+$('imgFile').onchange = async e => {
+  const f = e.target.files[0];
+  if (!f) return;
+  const { frames, delays } = await framesFromFile(f);
+  setPending(frames, delays);
   push();
-});
-$('pushBtn').onclick = () => { renderCard(currentState, $('task').value); push(); };
-$('imgFile').onchange = e => e.target.files[0] && renderImageFile(e.target.files[0]);
+};
 $('task').value = localStorage.getItem('nd75task') || '';
 $('task').oninput = () => localStorage.setItem('nd75task', $('task').value);
 $('rot').value = localStorage.getItem('nd75rot') || '0';
-$('rot').onchange = () => { localStorage.setItem('nd75rot', $('rot').value); renderCard(currentState, $('task').value); };
-renderCard('working', $('task').value);
+$('rot').onchange = () => { localStorage.setItem('nd75rot', $('rot').value); renderState(currentState); };
+$('autoPoll').checked = localStorage.getItem('nd75auto') === '1';
+$('autoPoll').onchange = () => { localStorage.setItem('nd75auto', $('autoPoll').checked ? '1' : '0'); if ($('autoPoll').checked) pollLoop(); };
+renderState('working');
 navigator.hid && connect(false).catch(() => {});
+if ($('autoPoll').checked) pollLoop();
 </script>
 </body>
 </html>
