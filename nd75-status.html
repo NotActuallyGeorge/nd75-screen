@@ -1,0 +1,300 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ND75 Status Screen</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; margin: 0; }
+  body { font: 15px/1.5 system-ui, sans-serif; background:#111418; color:#e8eaed; padding:24px; }
+  h1 { font-size:20px; margin-bottom:4px; }
+  .sub { color:#9aa0a6; font-size:13px; margin-bottom:20px; }
+  .wrap { display:flex; gap:28px; flex-wrap:wrap; align-items:flex-start; }
+  .panel { background:#1b1f24; border:1px solid #2a2f36; border-radius:10px; padding:18px; }
+  .controls { flex:1; min-width:320px; max-width:520px; display:flex; flex-direction:column; gap:14px; }
+  button { font:inherit; padding:9px 14px; border-radius:8px; border:1px solid #3a4048;
+           background:#242a31; color:#e8eaed; cursor:pointer; }
+  button:hover { background:#2d343d; }
+  button:disabled { opacity:.45; cursor:default; }
+  #connectBtn { background:#2b4a7a; border-color:#3d6cb3; font-weight:600; }
+  .staterow { display:flex; gap:8px; flex-wrap:wrap; }
+  .staterow button { flex:1; min-width:100px; font-weight:600; }
+  .b-working { border-color:#2e7d46 !important; } .b-working:hover { background:#1f3b2a !important; }
+  .b-waiting { border-color:#b58a2c !important; } .b-waiting:hover { background:#3d330f !important; }
+  .b-done    { border-color:#3d6cb3 !important; } .b-done:hover    { background:#22304a !important; }
+  .b-off     { border-color:#555   !important; }
+  input[type=text] { font:inherit; width:100%; padding:9px 12px; border-radius:8px;
+                     border:1px solid #3a4048; background:#12151a; color:#e8eaed; }
+  label { font-size:13px; color:#9aa0a6; }
+  select { font:inherit; background:#242a31; color:#e8eaed; border:1px solid #3a4048;
+           border-radius:6px; padding:5px 8px; }
+  .row { display:flex; gap:10px; align-items:center; }
+  #status { font-size:13px; padding:8px 12px; border-radius:8px; background:#12151a; color:#9aa0a6; }
+  #status.err { color:#f28b82; } #status.ok { color:#81c995; }
+  #bar { height:6px; background:#12151a; border-radius:3px; overflow:hidden; }
+  #barFill { height:100%; width:0%; background:#3d6cb3; transition:width .1s; }
+  #preview { image-rendering: pixelated; border:1px solid #2a2f36; border-radius:6px; background:#000; }
+  #log { font:12px/1.5 ui-monospace, monospace; background:#0b0d10; border-radius:8px; padding:10px;
+         height:180px; overflow-y:auto; white-space:pre-wrap; color:#8a9199; }
+  details summary { cursor:pointer; color:#9aa0a6; font-size:13px; }
+</style>
+</head>
+<body>
+<h1>ND75 Status Screen</h1>
+<div class="sub">Pushes a status card to the Chilkey ND75 LCD over WebHID. Keyboard must be wired via USB-C.</div>
+
+<div class="wrap">
+  <div class="panel controls">
+    <button id="connectBtn">🔌 Connect keyboard</button>
+
+    <div class="staterow">
+      <button class="b-working" data-state="working">● Working</button>
+      <button class="b-waiting" data-state="waiting">⏸ Needs input</button>
+      <button class="b-done"    data-state="done">✔ Done</button>
+    </div>
+
+    <div>
+      <label for="task">Task line (shown under the state)</label>
+      <input type="text" id="task" placeholder="e.g. East Palestine edit" maxlength="60">
+    </div>
+    <button id="pushBtn">Push to screen</button>
+
+    <div class="row">
+      <label>Rotation <select id="rot">
+        <option value="0">0°</option><option value="90">90°</option>
+        <option value="180">180°</option><option value="270">270°</option>
+      </select></label>
+      <label>Or push an image <input type="file" id="imgFile" accept="image/*"></label>
+    </div>
+
+    <div id="bar"><div id="barFill"></div></div>
+    <div id="status">Not connected.</div>
+    <details open><summary>Protocol log</summary><div id="log"></div></details>
+  </div>
+
+  <div class="panel">
+    <label>Preview (135×240)</label><br>
+    <canvas id="preview" width="135" height="240" style="width:202px;height:360px"></canvas>
+  </div>
+</div>
+
+<script>
+'use strict';
+const VID = 0x36B5, PID = 0x2BA7;            // Chilkey ND75
+const CTRL_PAGE = 0xFF13, SCREEN_PAGE = 0xFF68;
+const W = 135, H = 240, FRAME_BYTES = W * H * 2;
+const CHUNK = 4096, DEBOUNCE_MS = 30000;
+
+let ctrlDev = null, screenDev = null, lastPush = 0, busy = false;
+
+const $ = id => document.getElementById(id);
+const cv = $('preview'), ctx = cv.getContext('2d', { willReadFrequently: true });
+const logEl = $('log');
+const log = m => { logEl.textContent += m + '\n'; logEl.scrollTop = logEl.scrollHeight; };
+const setStatus = (m, cls = '') => { const s = $('status'); s.textContent = m; s.className = cls; };
+const hex = b => Array.from(b.slice(0, 12), x => x.toString(16).padStart(2, '0')).join(' ');
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+// ---------- connection ----------
+function claimInterfaces(devices) {
+  for (const d of devices) {
+    if (d.vendorId !== VID || d.productId !== PID) continue;
+    for (const c of d.collections) {
+      if (c.usagePage === CTRL_PAGE) ctrlDev = d;
+      if (c.usagePage === SCREEN_PAGE) screenDev = d;
+    }
+  }
+  return !!(ctrlDev && screenDev);
+}
+
+async function connect(interactive) {
+  ctrlDev = screenDev = null;
+  let devs = await navigator.hid.getDevices();
+  if (!claimInterfaces(devs) && interactive) {
+    devs = await navigator.hid.requestDevice({ filters: [{ vendorId: VID, productId: PID }] });
+    claimInterfaces(devs);
+  }
+  if (!ctrlDev || !screenDev) {
+    if (interactive) setStatus('ND75 not found — is it wired via USB-C?', 'err');
+    return false;
+  }
+  if (!ctrlDev.opened) await ctrlDev.open();
+  if (!screenDev.opened) await screenDev.open();
+  log(`connected: ctrl(page 0x${CTRL_PAGE.toString(16)}) + screen(page 0x${SCREEN_PAGE.toString(16)})`);
+  setStatus('Connected. Pick a state and push.', 'ok');
+  return true;
+}
+
+// ---------- rendering ----------
+const STATES = {
+  working: { color: '#34a853', icon: '●', label: 'WORKING' },
+  waiting: { color: '#fbbc05', icon: '⏸', label: 'NEEDS YOU' },
+  done:    { color: '#4285f4', icon: '✔', label: 'DONE' },
+};
+let currentState = 'working';
+
+function wrapText(c, text, maxW) {
+  const words = text.split(/\s+/), lines = [];
+  let line = '';
+  for (const w of words) {
+    const t = line ? line + ' ' + w : w;
+    if (c.measureText(t).width > maxW && line) { lines.push(line); line = w; }
+    else line = t;
+  }
+  if (line) lines.push(line);
+  return lines.slice(0, 5);
+}
+
+function renderCard(state, task) {
+  const s = STATES[state];
+  const rot = parseInt($('rot').value, 10);
+  const flip = rot === 90 || rot === 270;
+  const c = document.createElement('canvas');
+  c.width = flip ? H : W; c.height = flip ? W : H;
+  const g = c.getContext('2d');
+
+  g.fillStyle = '#0c0f13'; g.fillRect(0, 0, c.width, c.height);
+  g.fillStyle = s.color; g.fillRect(0, 0, c.width, 8);
+  g.textAlign = 'center';
+  const cx = c.width / 2;
+  g.fillStyle = s.color;
+  g.font = 'bold 52px sans-serif';
+  g.fillText(s.icon, cx, c.height * 0.32);
+  g.font = 'bold 19px sans-serif';
+  g.fillText(s.label, cx, c.height * 0.32 + 34);
+  g.fillStyle = '#e8eaed';
+  g.font = '15px sans-serif';
+  const lines = wrapText(g, task || '', c.width - 14);
+  lines.forEach((ln, i) => g.fillText(ln, cx, c.height * 0.62 + i * 19));
+  g.fillStyle = '#9aa0a6'; g.font = '13px sans-serif';
+  g.fillText(new Date().toTimeString().slice(0, 5), cx, c.height - 10);
+
+  drawRotated(c, rot);
+}
+
+function drawRotated(src, rot) {
+  ctx.save();
+  ctx.clearRect(0, 0, W, H);
+  ctx.translate(W / 2, H / 2);
+  ctx.rotate(rot * Math.PI / 180);
+  ctx.drawImage(src, -src.width / 2, -src.height / 2);
+  ctx.restore();
+}
+
+function renderImageFile(file) {
+  const img = new Image();
+  img.onload = () => {
+    const rot = parseInt($('rot').value, 10);
+    const flip = rot === 90 || rot === 270;
+    const c = document.createElement('canvas');
+    c.width = flip ? H : W; c.height = flip ? W : H;
+    const g = c.getContext('2d');
+    g.fillStyle = '#000'; g.fillRect(0, 0, c.width, c.height);
+    const k = Math.min(c.width / img.width, c.height / img.height);
+    const dw = img.width * k, dh = img.height * k;
+    g.drawImage(img, (c.width - dw) / 2, (c.height - dh) / 2, dw, dh);
+    drawRotated(c, rot);
+    URL.revokeObjectURL(img.src);
+    push();
+  };
+  img.src = URL.createObjectURL(file);
+}
+
+// ---------- protocol (see reference/protocol.md) ----------
+function rgb565(rgba) {
+  const out = new Uint8Array(rgba.length / 4 * 2);
+  for (let i = 0, o = 0; i < rgba.length; i += 4, o += 2) {
+    const v = ((rgba[i] >> 3) << 11) | ((rgba[i + 1] >> 2) << 5) | (rgba[i + 2] >> 3);
+    out[o] = v & 0xFF;        // little-endian: low byte first
+    out[o + 1] = v >> 8;
+  }
+  return out;
+}
+
+function buildChunks(frame) {
+  const n = Math.ceil((frame.length + 256) / CHUNK);
+  const chunks = Array.from({ length: n }, () => new Uint8Array(CHUNK).fill(0xFF));
+  chunks[0][0] = 1;   // frame count
+  chunks[0][1] = 0;   // single-frame delay (configurator sends 0 for static images)
+  let ci = 0, off = 256;
+  for (let i = 0; i < frame.length; i++) {
+    chunks[ci][off++] = frame[i];
+    if (off === CHUNK) { off = 0; ci++; }
+  }
+  return chunks;
+}
+
+async function push() {
+  if (busy) return;
+  const wait = DEBOUNCE_MS - (Date.now() - lastPush);
+  if (wait > 0) { setStatus(`Flash-wear guard: wait ${Math.ceil(wait / 1000)}s`, 'err'); return; }
+  if (!ctrlDev && !(await connect(true))) return;
+  busy = true; $('pushBtn').disabled = true;
+  try {
+    const frame = rgb565(ctx.getImageData(0, 0, W, H).data);
+    const chunks = buildChunks(frame);
+    log(`push: ${frame.length} B → ${chunks.length} chunks`);
+
+    const start = new Uint8Array(64);
+    start[0] = 0x04; start[1] = 0x72; start[2] = 0x02;
+    start[8] = chunks.length & 0xFF; start[9] = chunks.length >> 8;
+    await ctrlDev.sendFeatureReport(0, start);
+    await sleep(5);
+    const resp = await ctrlDev.receiveFeatureReport(0);
+    log('04 72 resp: ' + hex(new Uint8Array(resp.buffer)));
+
+    await new Promise((resolve, reject) => {
+      let idx = 0;
+      const timer = setTimeout(() => { screenDev.oninputreport = null; reject(new Error('ACK timeout')); }, 30000);
+      screenDev.oninputreport = async () => {
+        try {
+          idx++;
+          if (idx >= chunks.length) {
+            clearTimeout(timer); screenDev.oninputreport = null;
+            const end = new Uint8Array(64); end[0] = 0x04; end[1] = 0x02;
+            await ctrlDev.sendFeatureReport(0, end);
+            resolve(); return;
+          }
+          $('barFill').style.width = Math.floor(idx / chunks.length * 100) + '%';
+          await screenDev.sendReport(0, chunks[idx]);
+        } catch (e) { clearTimeout(timer); screenDev.oninputreport = null; reject(e); }
+      };
+      screenDev.sendReport(0, chunks[0]).catch(e => { clearTimeout(timer); reject(e); });
+    });
+
+    lastPush = Date.now();
+    $('barFill').style.width = '100%';
+    setStatus('Pushed ✔ ' + new Date().toLocaleTimeString(), 'ok');
+    log('done');
+  } catch (e) {
+    setStatus('Failed: ' + e.message, 'err');
+    log('ERROR: ' + e.message);
+  } finally {
+    busy = false; $('pushBtn').disabled = false;
+    setTimeout(() => { $('barFill').style.width = '0%'; }, 1200);
+  }
+}
+
+// ---------- wiring ----------
+if (!navigator.hid) {
+  setStatus('WebHID unavailable. Open this page in Chrome/Edge (file:// or http://localhost works).', 'err');
+  $('connectBtn').disabled = true;
+}
+$('connectBtn').onclick = () => connect(true).catch(e => setStatus(e.message, 'err'));
+document.querySelectorAll('[data-state]').forEach(b => b.onclick = () => {
+  currentState = b.dataset.state;
+  renderCard(currentState, $('task').value);
+  push();
+});
+$('pushBtn').onclick = () => { renderCard(currentState, $('task').value); push(); };
+$('imgFile').onchange = e => e.target.files[0] && renderImageFile(e.target.files[0]);
+$('task').value = localStorage.getItem('nd75task') || '';
+$('task').oninput = () => localStorage.setItem('nd75task', $('task').value);
+$('rot').value = localStorage.getItem('nd75rot') || '0';
+$('rot').onchange = () => { localStorage.setItem('nd75rot', $('rot').value); renderCard(currentState, $('task').value); };
+renderCard('working', $('task').value);
+navigator.hid && connect(false).catch(() => {});
+</script>
+</body>
+</html>
