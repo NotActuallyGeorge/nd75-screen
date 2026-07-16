@@ -236,9 +236,18 @@ async function push() {
     const chunks = buildChunks(frame);
     log(`push: ${frame.length} B → ${chunks.length} chunks`);
 
+    // 04 18 = begin-transaction; firmware watchdog-resets if 04 72 arrives without it
+    const prep = new Uint8Array(64);
+    prep[0] = 0x04; prep[1] = 0x18;
+    await ctrlDev.sendFeatureReport(0, prep);
+    await sleep(5);
+    const prepResp = await ctrlDev.receiveFeatureReport(0);
+    log('04 18 resp: ' + hex(new Uint8Array(prepResp.buffer)));
+
     const start = new Uint8Array(64);
     start[0] = 0x04; start[1] = 0x72; start[2] = 0x02;
     start[8] = chunks.length & 0xFF; start[9] = chunks.length >> 8;
+    await sleep(5);
     await ctrlDev.sendFeatureReport(0, start);
     await sleep(5);
     const resp = await ctrlDev.receiveFeatureReport(0);
@@ -254,6 +263,9 @@ async function push() {
             clearTimeout(timer); screenDev.oninputreport = null;
             const end = new Uint8Array(64); end[0] = 0x04; end[1] = 0x02;
             await ctrlDev.sendFeatureReport(0, end);
+            await sleep(5);
+            const endResp = await ctrlDev.receiveFeatureReport(0);
+            log('04 02 resp: ' + hex(new Uint8Array(endResp.buffer)));
             resolve(); return;
           }
           $('barFill').style.width = Math.floor(idx / chunks.length * 100) + '%';
@@ -282,6 +294,13 @@ if (!navigator.hid) {
   $('connectBtn').disabled = true;
 }
 $('connectBtn').onclick = () => connect(true).catch(e => setStatus(e.message, 'err'));
+if (navigator.hid) navigator.hid.ondisconnect = ev => {
+  if (ev.device === ctrlDev || ev.device === screenDev) {
+    ctrlDev = screenDev = null;
+    log('device disconnected');
+    setStatus('Keyboard disconnected — reconnect and retry.', 'err');
+  }
+};
 document.querySelectorAll('[data-state]').forEach(b => b.onclick = () => {
   currentState = b.dataset.state;
   renderCard(currentState, $('task').value);

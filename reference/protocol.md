@@ -25,8 +25,13 @@ The official configurator is a WebHID app — everything below was lifted from i
 2. Build payload as `ceil((frameBytes*frameCount + 256) / 4096)` chunks of 4096 bytes:
    - Bytes 0–255 of chunk 0 = header: `[0]` = frame count, `[1..count]` = per-frame delay values, rest `0xFF`
    - Frames packed back-to-back starting at offset 256, padded with `0xFF` at the end
-3. On **control** interface: `sendFeatureReport(0, [0x04, 0x72, 0x02, 0,0,0,0,0, lenLo, lenHi, ...])`
-   where `len` = chunk count (16-bit, byte 8 = low, byte 9 = high). Then `receiveFeatureReport` for status.
+3. On **control** interface, **begin-transaction first**: `sendFeatureReport(0, [0x04, 0x18, 0...])`,
+   sleep 5 ms, `receiveFeatureReport(0)`. **Skipping 04 18 makes the firmware watchdog-reset**
+   (brief USB disconnect, upload discarded). Every configurator transaction (get0410, get0426,
+   set0472) opens with 04 18.
+   Then: `sendFeatureReport(0, [0x04, 0x72, 0x02, 0,0,0,0,0, lenLo, lenHi, ...])`
+   where `len` = chunk count (16-bit, byte 8 = low, byte 9 = high), sleep 5 ms,
+   `receiveFeatureReport` for status. 5 ms sleeps between every control-interface step.
 4. On **screen** interface: `sendReport(0, chunk[0])`, then on each input-report ACK send the next chunk.
 5. After last chunk ACK: on **control** interface `sendFeatureReport(0, [0x04, 0x02, ...])` = end-of-transfer.
    Configurator also calls `get0405`/`hid0402` housekeeping around transfers.
