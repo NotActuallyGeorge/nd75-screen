@@ -184,6 +184,9 @@ def main():
     # waiting / done / bored: show the original request again, drop live activity
     task = clean_task(explicit_task) or prev.get("prompt") or prev.get("task") or ""
     if arg == "bored":
+        # SessionEnd from one session must not clobber another session mid-turn
+        if prev.get("state") == "working":
+            return
         task = ""  # page shows "feed me a task"
     save_state({"state": arg, "task": task, "prompt": prev.get("prompt", "")})
 
