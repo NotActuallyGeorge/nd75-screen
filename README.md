@@ -157,6 +157,15 @@ serves a Done/NEEDS YOU state older than 20 minutes as Bored, so an abandoned
 keyboard asks for work. SessionEnd sets Bored directly but never overrides
 another session that is actively working.
 
+The cards show real content, not just labels:
+
+- NEEDS YOU shows what Claude is asking: the Notification message ("Claude
+  needs your permission to use Bash") or, for AskUserQuestion tool calls, the
+  question text itself. The next tool call flips the card back to Working.
+- DONE shows the first line of Claude's recap, read from the session
+  transcript (`transcript_path` in the Stop hook payload, markdown stripped,
+  latest text entry in the last 256 KB).
+
 ## Live Activity and Agent Progress
 
 Two extra events make the Working card show what Claude is actually doing

@@ -14,6 +14,7 @@ later events can compose the task line (original prompt, agent counts, timestamp
 
 import json
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -29,7 +30,7 @@ ACTIVITY_MIN_S = float(os.environ.get("ND75_ACTIVITY_MIN_S", "45"))
 
 # Bookkeeping tools that aren't worth a flash write.
 SKIP_TOOLS = {"TodoWrite", "TaskCreate", "TaskUpdate", "TaskList", "TaskGet",
-              "AskUserQuestion", "EnterPlanMode", "ExitPlanMode", "ToolSearch"}
+              "EnterPlanMode", "ExitPlanMode", "ToolSearch"}
 
 
 def clean_task(value, limit=60):
@@ -63,6 +64,44 @@ def read_current_task():
         text = line.lstrip("#* ").strip()
         if text:
             return clean_task(text)
+    return ""
+
+
+def strip_markdown(text):
+    text = re.sub(r"```.*?```", " ", text, flags=re.S)
+    text = text.replace("`", "").replace("**", "")
+    text = re.sub(r"^\s*[#>*-]+\s+", "", text, flags=re.M)   # heading/list markers
+    text = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", text)     # [label](url) -> label
+    return text
+
+
+def last_assistant_text(transcript_path):
+    """First words of Claude's latest reply — the recap line for the DONE card."""
+    try:
+        with open(transcript_path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - 262144))
+            tail = f.read().decode("utf-8", "replace")
+    except (OSError, TypeError):
+        return ""
+    for line in reversed(tail.splitlines()):
+        try:
+            entry = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if entry.get("type") != "assistant":
+            continue
+        content = (entry.get("message") or {}).get("content")
+        if isinstance(content, str):
+            text = content
+        elif isinstance(content, list):
+            text = " ".join(c.get("text", "") for c in content
+                            if isinstance(c, dict) and c.get("type") == "text")
+        else:
+            continue
+        text = clean_task(strip_markdown(text))
+        if text:
+            return text
     return ""
 
 
@@ -125,8 +164,26 @@ def compose_task(data):
 
 def handle_event(event, payload):
     data = load_state()
-    if data.get("state") != "working":
+    if data.get("state") not in {"working", "waiting"}:
         return
+
+    # Asking the user a question IS the waiting state — show the question itself
+    if event == "activity" and payload.get("tool_name") == "AskUserQuestion":
+        if payload.get("agent_id"):
+            return
+        questions = (payload.get("tool_input") or {}).get("questions") or [{}]
+        question = clean_task(questions[0].get("question"))
+        save_state({"state": "waiting", "task": question or data.get("prompt", ""),
+                    "prompt": data.get("prompt", "")})
+        return
+
+    # Any other tool call while "waiting" means the question got answered
+    if data.get("state") == "waiting":
+        if event != "activity" or payload.get("agent_id"):
+            return
+        data = {"state": "working", "task": data.get("prompt", ""),
+                "prompt": data.get("prompt", ""),
+                "agents_total": 0, "agents_done": 0, "activity": "", "activity_ts": 0}
 
     if event == "agent_done":
         data["agents_done"] = data.get("agents_done", 0) + 1
@@ -181,9 +238,15 @@ def main():
                     "agents_total": 0, "agents_done": 0, "activity": "", "activity_ts": 0})
         return
 
-    # waiting / done / bored: show the original request again, drop live activity
-    task = clean_task(explicit_task) or prev.get("prompt") or prev.get("task") or ""
-    if arg == "bored":
+    if arg == "waiting":
+        # NEEDS YOU: show what Claude is asking for (Notification message)
+        message = clean_task(strip_markdown(str(payload.get("message") or "")))
+        task = clean_task(explicit_task) or message or prev.get("prompt") or prev.get("task") or ""
+    elif arg == "done":
+        # DONE: show the start of Claude's recap from the session transcript
+        recap = last_assistant_text(payload.get("transcript_path"))
+        task = clean_task(explicit_task) or recap or prev.get("prompt") or prev.get("task") or ""
+    else:  # bored
         # SessionEnd from one session must not clobber another session mid-turn
         if prev.get("state") == "working":
             return
