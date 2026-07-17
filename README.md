@@ -82,6 +82,31 @@ settings or hooks:
         ]
       }
     ],
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash ~/nd75-screen/set_state.sh activity",
+            "async": true,
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "SubagentStop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "bash ~/nd75-screen/set_state.sh agent_done",
+            "async": true,
+            "timeout": 5
+          }
+        ]
+      }
+    ],
     "Stop": [
       {
         "hooks": [
@@ -129,6 +154,26 @@ when the state or task changes.
 The Done state is intentionally not attached to Claude's Stop event. Stop fires
 after every response, even when the broader task is not complete, so it maps to
 Waiting instead.
+
+## Live Activity and Agent Progress
+
+Two extra events make the Working card show what Claude is actually doing
+instead of a static task line:
+
+- `set_state.sh activity` (PreToolUse, all tools) rewrites the task line from
+  the tool call — `Editing set_state.py`, `Running: Check repo status`,
+  `Searching the web`, `Driving Chrome`, and so on. Spawning a subagent via the
+  Task tool switches the line to agent progress: `2 agents running`, then
+  `Agent 1/2 done` as SubagentStop events arrive via `set_state.sh agent_done`.
+- Activity changes are throttled to one per 90 seconds
+  (`ND75_ACTIVITY_MIN_S` overrides) so flash writes stay bounded; the page's
+  30-second push debounce coalesces on top of that. State transitions and agent
+  counts always apply immediately.
+- Tool calls made inside subagents carry `agent_id` and are ignored; the
+  counter is their representation. Bookkeeping tools (TodoWrite, task tools)
+  never touch the screen.
+- On Stop/Notification the original prompt returns as the task line, so
+  NEEDS YOU shows the request Claude wants input on, not the last tool used.
 
 ## Hook Data Handling
 
