@@ -112,7 +112,7 @@ settings or hooks:
         "hooks": [
           {
             "type": "command",
-            "command": "bash ~/nd75-screen/set_state.sh waiting",
+            "command": "bash ~/nd75-screen/set_state.sh done",
             "async": true,
             "timeout": 5
           }
@@ -151,9 +151,11 @@ Then open the HTML page, connect the keyboard, and enable **Auto**. The page
 polls `http://localhost:8765/state.json` every five seconds and only uploads
 when the state or task changes.
 
-The Done state is intentionally not attached to Claude's Stop event. Stop fires
-after every response, even when the broader task is not complete, so it maps to
-Waiting instead.
+State mapping: Stop maps to Done (Claude finished its turn), Notification maps
+to NEEDS YOU (Claude is blocked on input or permission), and the state server
+serves a Done/NEEDS YOU state older than 20 minutes as Bored, so an abandoned
+keyboard asks for work. SessionEnd sets Bored directly but never overrides
+another session that is actively working.
 
 ## Live Activity and Agent Progress
 
@@ -165,9 +167,9 @@ instead of a static task line:
   `Searching the web`, `Driving Chrome`, and so on. Spawning a subagent via the
   Task tool switches the line to agent progress: `2 agents running`, then
   `Agent 1/2 done` as SubagentStop events arrive via `set_state.sh agent_done`.
-- Activity changes are throttled to one per 90 seconds
+- Activity changes are throttled to one per 45 seconds
   (`ND75_ACTIVITY_MIN_S` overrides) so flash writes stay bounded; the page's
-  30-second push debounce coalesces on top of that. State transitions and agent
+  10-second push debounce coalesces on top of that. State transitions and agent
   counts always apply immediately.
 - Tool calls made inside subagents carry `agent_id` and are ignored; the
   counter is their representation. Bookkeeping tools (TodoWrite, task tools)

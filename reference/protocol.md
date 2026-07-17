@@ -59,6 +59,8 @@ chunk ACK — flash-write pacing — ~3 s total for a single frame). Screen-inte
 
 ## Flash-wear policy (design decision)
 
-Only write on **state transitions** (working → waiting-for-input → done), debounced ≥30 s.
-Typical day ≈ 20–50 writes; even at a conservative 10k flash cycles that's years of headroom.
+Only write on **state/task-line changes**, debounced ≥10 s page-side, with activity-line
+changes additionally throttled to one per 45 s producer-side (`ND75_ACTIVITY_MIN_S`).
+Heavy-use worst case ≈ a few hundred writes/day — roughly a year of headroom at a
+conservative 100k flash cycles; raise the throttles if the screen ever degrades.
 Never poll-refresh on a timer.

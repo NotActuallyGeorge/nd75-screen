@@ -25,7 +25,7 @@ STATE_FILE = ROOT / "state.json"
 
 # Min seconds between activity-driven task-line changes. Keeps flash writes bounded:
 # the page adds a 30 s push debounce on top and coalesces to the latest text.
-ACTIVITY_MIN_S = float(os.environ.get("ND75_ACTIVITY_MIN_S", "90"))
+ACTIVITY_MIN_S = float(os.environ.get("ND75_ACTIVITY_MIN_S", "45"))
 
 # Bookkeeping tools that aren't worth a flash write.
 SKIP_TOOLS = {"TodoWrite", "TaskCreate", "TaskUpdate", "TaskList", "TaskGet",
