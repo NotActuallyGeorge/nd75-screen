@@ -86,9 +86,10 @@
 const VID = 0x36B5, PID = 0x2BA7;            // Chilkey ND75
 const CTRL_PAGE = 0xFF13, SCREEN_PAGE = 0xFF68;
 const W = 135, H = 240, CHUNK = 4096, DEBOUNCE_MS = 30000;
-const MAX_FRAMES = 24;                        // firmware cap is 60; keep uploads under ~1 min
+const DELAY_TICK_MS = 2, MAX_DELAY_TICKS = 255, DEFAULT_GIF_DELAY_MS = 100;
+const MAX_GIF_FRAMES = 6;                     // raw frames take ~3.5s each to flash
 const ORANGE = '#d97757', BG = '#1a1917', FG = '#e8e6e3', DIM = '#7d7a75';
-const SPIN = ['·', '✢', '✳', '✶', '✻', '✶', '✳', '✢'];   // Claude Code thinking glyphs
+const WORKING_GLYPHS = ['✢', '✳', '✻'];
 
 let ctrlDev = null, screenDev = null, lastPush = 0, busy = false;
 let currentState = 'working';
@@ -101,6 +102,12 @@ const log = m => { logEl.textContent += m + '\n'; logEl.scrollTop = logEl.scroll
 const setStatus = (m, cls = '') => { const s = $('status'); s.textContent = m; s.className = cls; };
 const hex = b => Array.from(b.slice(0, 12), x => x.toString(16).padStart(2, '0')).join(' ');
 const sleep = ms => new Promise(r => setTimeout(r, ms));
+const normalizeDelayMs = ms => {
+  if (!Number.isFinite(ms) || ms <= 0) return 0;
+  return Math.min(MAX_DELAY_TICKS * DELAY_TICK_MS,
+                  Math.max(DELAY_TICK_MS, Math.round(ms / DELAY_TICK_MS) * DELAY_TICK_MS));
+};
+const delayMsToTicks = ms => normalizeDelayMs(ms) / DELAY_TICK_MS;
 
 // ---------- connection ----------
 function claimInterfaces(devices) {
@@ -214,16 +221,19 @@ function baseCard(g, w, h, accent, glyph, title, task, hint) {
   g.fillText(hint, w / 2, h - 12);
 }
 
+function workingState(task) {
+  const frames = WORKING_GLYPHS.map((glyph, i) =>
+    frameCanvas((g, w, h) =>
+      baseCard(g, w, h, ORANGE, glyph, 'Working' + '.'.repeat(i + 1), task, 'esc to interrupt')));
+  return { delay: 500, frames };
+}
+
 const STATE_FRAMES = {
-  working: task => ({
-    delay: 40,   // centiseconds per frame — calm ~3s pulse cycle, not frantic
-    frames: SPIN.map((glyph, i) => frameCanvas((g, w, h) =>
-      baseCard(g, w, h, ORANGE, glyph, 'Working' + '.'.repeat(1 + i % 3), task, 'esc to interrupt'))),
-  }),
+  working: workingState,
   waiting: task => ({
-    delay: 45,
-    frames: [0, 1].map(b => frameCanvas((g, w, h) =>
-      baseCard(g, w, h, '#e2a33d', b ? '❯ █' : '❯', 'NEEDS YOU', task, 'waiting for input'))),
+    delay: 0,
+    frames: [frameCanvas((g, w, h) =>
+      baseCard(g, w, h, '#e2a33d', '❯', 'NEEDS YOU', task, 'waiting for input'))],
   }),
   done: task => ({
     delay: 0,
@@ -231,7 +241,7 @@ const STATE_FRAMES = {
       baseCard(g, w, h, '#6fbf8f', '⏺', 'DONE', task, new Date().toTimeString().slice(0, 5)))],
   }),
   bored: task => ({
-    delay: 50,
+    delay: 500,
     frames: [0, 1].map(b => frameCanvas((g, w, h) =>
       baseCard(g, w, h, '#8a9199', b ? '· █' : '·', 'bored.', task || 'feed me a task', 'ready when you are'))),
   }),
@@ -239,13 +249,19 @@ const STATE_FRAMES = {
 
 function setPending(frames, delay) {
   pendingFrames = frames;
-  pendingDelays = frames.map((_, i) => Array.isArray(delay) ? delay[i] : delay);
-  if (previewTimer) clearInterval(previewTimer);
+  pendingDelays = frames.map((_, i) => normalizeDelayMs(Array.isArray(delay) ? delay[i] : delay));
+  if (previewTimer) clearTimeout(previewTimer);
   let i = 0;
   ctx.putImageData(frames[0], 0, 0);
   if (frames.length > 1) {
-    const ms = Math.max(80, (pendingDelays[0] || 15) * 10);
-    previewTimer = setInterval(() => { i = (i + 1) % frames.length; ctx.putImageData(frames[i], 0, 0); }, ms);
+    const advance = () => {
+      previewTimer = setTimeout(() => {
+        i = (i + 1) % frames.length;
+        ctx.putImageData(frames[i], 0, 0);
+        advance();
+      }, pendingDelays[i] || DEFAULT_GIF_DELAY_MS);
+    };
+    advance();
   }
 }
 
@@ -255,23 +271,38 @@ function renderState(state) {
   setPending(frames, delay);
 }
 
+function selectFrameIndices(frameCount, limit) {
+  const count = Math.min(frameCount, limit);
+  return Array.from({ length: count }, (_, i) => Math.floor(i * frameCount / count));
+}
+
 async function framesFromFile(file) {
   if (file.type === 'image/gif' && 'ImageDecoder' in window) {
     const dec = new ImageDecoder({ data: await file.arrayBuffer(), type: 'image/gif' });
     await dec.tracks.ready;
-    const count = Math.min(dec.tracks.selectedTrack.frameCount, MAX_FRAMES);
+    const sourceCount = dec.tracks.selectedTrack.frameCount;
+    if (!sourceCount) throw new Error('GIF contains no frames');
+    const selected = new Set(selectFrameIndices(sourceCount, MAX_GIF_FRAMES));
     const frames = [], delays = [];
-    for (let i = 0; i < count; i++) {
-      const { image } = await dec.decode({ frameIndex: i });
-      frames.push(frameCanvas((g, w, h) => {
-        g.fillStyle = '#000'; g.fillRect(0, 0, w, h);
-        const k = Math.min(w / image.displayWidth, h / image.displayHeight);
-        g.drawImage(image, (w - image.displayWidth * k) / 2, (h - image.displayHeight * k) / 2,
-                    image.displayWidth * k, image.displayHeight * k);
-      }));
-      delays.push(Math.min(255, Math.max(3, Math.round((image.duration || 100000) / 10000))));
-      image.close();
+    try {
+      for (let i = 0; i < sourceCount; i++) {
+        const { image } = await dec.decode({ frameIndex: i });
+        if (selected.has(i)) {
+          frames.push(frameCanvas((g, w, h) => {
+            g.fillStyle = '#000'; g.fillRect(0, 0, w, h);
+            const k = Math.min(w / image.displayWidth, h / image.displayHeight);
+            g.drawImage(image, (w - image.displayWidth * k) / 2, (h - image.displayHeight * k) / 2,
+                        image.displayWidth * k, image.displayHeight * k);
+          }));
+          delays.push(0);
+        }
+        delays[delays.length - 1] += image.duration ? image.duration / 1000 : DEFAULT_GIF_DELAY_MS;
+        image.close();
+      }
+    } finally {
+      dec.close();
     }
+    log(`GIF: ${sourceCount} source frame(s) → ${frames.length} upload frame(s)`);
     return { frames, delays };
   }
   const img = await new Promise((res, rej) => {
@@ -304,7 +335,7 @@ function buildChunks(encFrames, delays) {
   const n = Math.ceil(total / CHUNK);
   const chunks = Array.from({ length: n }, () => new Uint8Array(CHUNK).fill(0xFF));
   chunks[0][0] = encFrames.length;
-  encFrames.forEach((_, f) => { chunks[0][1 + f] = delays[f] || 0; });
+  encFrames.forEach((_, f) => { chunks[0][1 + f] = delayMsToTicks(delays[f]); });
   let ci = 0, off = 256;
   for (const enc of encFrames)
     for (let i = 0; i < enc.length; i++) {
@@ -324,7 +355,9 @@ async function push() {
     const frames = pendingFrames.length ? pendingFrames : [ctx.getImageData(0, 0, W, H)];
     const enc = frames.map(f => rgb565(f.data));
     const chunks = buildChunks(enc, pendingDelays);
-    log(`push: ${frames.length} frame(s) → ${chunks.length} chunks (~${Math.max(3, Math.round(chunks.length * 0.22))}s)`);
+    const estimateSeconds = Math.max(3, Math.round(chunks.length * 0.22));
+    log(`push: ${frames.length} frame(s) → ${chunks.length} chunks (~${estimateSeconds}s)`);
+    setStatus(`Uploading ${frames.length} frame(s), about ${estimateSeconds}s...`);
 
     // 04 18 begin-transaction, then 04 72 transfer-start. Working capture shows byte[3]=1
     // (ready) in the 04 72 response; on 0 the firmware silently discards all chunks.

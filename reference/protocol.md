@@ -38,7 +38,9 @@ chunk ACK — flash-write pacing — ~3 s total for a single frame). Screen-inte
    encoder at bundle offset ~1794005): `v = (r>>3)<<11 | (g>>2)<<5 | b>>3`, emit low byte then
    high byte. 135×240×2 = 64,800 bytes per frame. Alpha ignored.
 2. Build payload as `ceil((frameBytes*frameCount + 256) / 4096)` chunks of 4096 bytes:
-   - Bytes 0–255 of chunk 0 = header: `[0]` = frame count, `[1..count]` = per-frame delay values, rest `0xFF`
+   - Bytes 0–255 of chunk 0 = header: `[0]` = frame count, `[1..count]` = per-frame delay
+     in **2 ms ticks**, rest `0xFF`. The official configurator converts a GIF delay from
+     centiseconds with `delay * 10 / 2`; the one-byte maximum is therefore about 510 ms/frame.
    - Frames packed back-to-back starting at offset 256, padded with `0xFF` at the end
 3. On **control** interface, **begin-transaction first**: `sendFeatureReport(0, [0x04, 0x18, 0...])`,
    sleep 5 ms, `receiveFeatureReport(0)`. **Skipping 04 18 makes the firmware watchdog-reset**

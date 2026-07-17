@@ -5,18 +5,37 @@ The page (nd75-status.html, "Auto" checkbox) polls http://localhost:8765/state.j
 every 5s; Claude Code hooks write the file via set_state.sh. Exits silently if the
 port is already taken (cron keepalive calls this every minute).
 """
+import errno
 import http.server
 import os
 import sys
+from urllib.parse import urlsplit
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 PORT = 8765
+
+
+def allowed_origin(origin):
+    if not origin:
+        return None
+    if origin == 'null':  # file:// page
+        return origin
+    parsed = urlsplit(origin)
+    if parsed.scheme in {'http', 'https'} and parsed.hostname in {'localhost', '127.0.0.1', '::1'}:
+        return origin
+    return None
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path.split('?')[0] != '/state.json':
             self.send_response(404)
+            self.end_headers()
+            return
+        origin = self.headers.get('Origin')
+        cors_origin = allowed_origin(origin)
+        if origin and not cors_origin:
+            self.send_response(403)
             self.end_headers()
             return
         try:
@@ -26,7 +45,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             body = b'{"state":"bored","task":""}'
         self.send_response(200)
         self.send_header('Content-Type', 'application/json')
-        self.send_header('Access-Control-Allow-Origin', '*')
+        if cors_origin:
+            self.send_header('Access-Control-Allow-Origin', cors_origin)
+            self.send_header('Vary', 'Origin')
         self.send_header('Cache-Control', 'no-store')
         self.send_header('Content-Length', str(len(body)))
         self.end_headers()
@@ -39,6 +60,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
 if __name__ == '__main__':
     try:
         server = http.server.HTTPServer(('127.0.0.1', PORT), Handler)
-    except OSError:
-        sys.exit(0)   # already running
+    except OSError as exc:
+        if exc.errno == errno.EADDRINUSE:
+            sys.exit(0)   # already running
+        raise
     server.serve_forever()
