@@ -1,4 +1,6 @@
 state.json
 state.json.tmp
+.state.lock
+.state.json.*.tmp
 nohup.out
 __pycache__/

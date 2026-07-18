@@ -42,7 +42,7 @@
 </head>
 <body>
 <h1>ND75 Status Screen</h1>
-<div class="sub">Claude Code agent status on the Chilkey ND75 LCD, over WebHID. Keyboard must be wired via USB-C.</div>
+<div class="sub">Claude Code / Codex agent status on the Chilkey ND75 LCD, over WebHID. Keyboard must be wired via USB-C.</div>
 
 <div class="wrap">
   <div class="panel controls">
@@ -57,11 +57,14 @@
 
     <div>
       <label for="task">Task line (shown under the state)</label>
-      <input type="text" id="task" placeholder="e.g. East Palestine edit" maxlength="60">
+      <input type="text" id="task" placeholder="e.g. East Palestine edit" maxlength="96">
     </div>
     <button id="pushBtn">Push to screen</button>
 
     <div class="row">
+      <label>Agent <select id="provider">
+        <option value="claude">Claude</option><option value="codex">Codex</option>
+      </select></label>
       <label>Rotation <select id="rot">
         <option value="0">0°</option><option value="90">90°</option>
         <option value="180">180°</option><option value="270">270°</option>
@@ -85,11 +88,21 @@
 'use strict';
 const VID = 0x36B5, PID = 0x2BA7;            // Chilkey ND75
 const CTRL_PAGE = 0xFF13, SCREEN_PAGE = 0xFF68;
-const W = 135, H = 240, CHUNK = 4096, DEBOUNCE_MS = 10000;
+const W = 135, H = 240, CHUNK = 4096, DEBOUNCE_MS = 15000;
+const THINKING_IDLE_MS = 30000;
 const DELAY_TICK_MS = 2, MAX_DELAY_TICKS = 255, DEFAULT_GIF_DELAY_MS = 100;
 const MAX_GIF_FRAMES = 6;                     // raw frames take ~3.5s each to flash
-const ORANGE = '#d97757', BG = '#1a1917', FG = '#e8e6e3', DIM = '#7d7a75';
+const ORANGE = '#d97757', CODEX_GREEN = '#10a37f', CODEX_GLOW = '#b8ffe9';
+const BG = '#1a1917', FG = '#e8e6e3', DIM = '#7d7a75';
 const WORKING_GLYPHS = ['✢', '✳', '✻'];
+// Screen-safe entries from Claude Code's built-in spinner verb list.
+const CLAUDE_SPINNER_VERBS = [
+  'Baking', 'Beaming', 'Booping', 'Brewing', 'Calculating', 'Cogitating',
+  'Computing', 'Cooking', 'Crafting', 'Finagling', 'Hatching', 'Honking',
+  'Ideating', 'Marinating', 'Moseying', 'Mulling', 'Musing', 'Noodling',
+  'Percolating', 'Pondering', 'Processing', 'Puttering', 'Ruminating',
+  'Sauteing', 'Spinning', 'Thinking', 'Tinkering', 'Vibing', 'Working', 'Zesting',
+];
 
 let ctrlDev = null, screenDev = null, lastPush = 0, busy = false;
 let currentState = 'working';
@@ -179,7 +192,7 @@ async function initDevice() {
 }
 
 // ---------- frame rendering ----------
-function wrapText(c, text, maxW) {
+function wrapText(c, text, maxW, maxLines = 4) {
   const words = String(text).split(/\s+/).filter(Boolean), lines = [];
   let line = '';
   for (const w of words) {
@@ -188,7 +201,7 @@ function wrapText(c, text, maxW) {
     else line = t;
   }
   if (line) lines.push(line);
-  return lines.slice(0, 4);
+  return lines.slice(0, maxLines);
 }
 
 // Renders via draw(g, w, h) at the rotation-corrected size, returns 135x240 ImageData.
@@ -213,19 +226,147 @@ function baseCard(g, w, h, accent, glyph, title, task, hint) {
   g.fillStyle = accent;
   g.font = 'bold 46px ui-monospace, monospace';
   g.fillText(glyph, w / 2, h * 0.30);
-  g.font = 'bold 16px ui-monospace, monospace';
+  g.font = `bold ${title.length > 12 ? 14 : 16}px ui-monospace, monospace`;
   g.fillText(title, w / 2, h * 0.30 + 34);
-  g.fillStyle = FG; g.font = '13px ui-monospace, monospace';
-  wrapText(g, task, w - 12).forEach((ln, k) => g.fillText(ln, w / 2, h * 0.58 + k * 17));
-  g.fillStyle = DIM; g.font = '11px ui-monospace, monospace';
-  g.fillText(hint, w / 2, h - 12);
+  g.fillStyle = FG; g.font = '11px ui-monospace, monospace';
+  const taskLines = hint ? 5 : 7;
+  wrapText(g, task, w - 12, taskLines)
+    .forEach((ln, k) => g.fillText(ln, w / 2, h * 0.57 + k * 14));
+  if (hint) {
+    g.fillStyle = DIM; g.font = '11px ui-monospace, monospace';
+    g.fillText(hint, w / 2, h - 12);
+  }
 }
 
-function workingState(task) {
+// A six-loop Codex knot. The shape stays fixed while one pair of loops lights
+// per frame, so the animation reads cleanly on the keyboard's small LCD.
+function drawCodexMark(g, cx, cy, phase, scale = 1) {
+  const active = (phase * 2) % 6;
+  g.save();
+  g.translate(cx, cy);
+  g.scale(scale, scale);
+  g.lineWidth = 4.5;
+  g.lineCap = 'round';
+  g.lineJoin = 'round';
+  for (let i = 0; i < 6; i++) {
+    g.save();
+    g.rotate(i * Math.PI / 3);
+    g.strokeStyle = (i === active || i === (active + 1) % 6) ? CODEX_GLOW : CODEX_GREEN;
+    g.beginPath();
+    g.moveTo(-4, -21);
+    g.bezierCurveTo(8, -22, 17, -14, 17, -4);
+    g.lineTo(17, 4);
+    g.lineTo(8, 9);
+    g.bezierCurveTo(8, 1, 4, -7, -4, -9);
+    g.lineTo(-10, -5);
+    g.stroke();
+    g.restore();
+  }
+  g.restore();
+}
+
+function stableVerb(task) {
+  let seed = 0;
+  for (const char of String(task)) seed = ((seed * 31) + char.charCodeAt(0)) >>> 0;
+  return CLAUDE_SPINNER_VERBS[seed % CLAUDE_SPINNER_VERBS.length];
+}
+
+function clipText(g, text, maxW) {
+  const value = String(text || '');
+  if (g.measureText(value).width <= maxW) return value;
+  let out = value;
+  while (out.length && g.measureText(out + '...').width > maxW) out = out.slice(0, -1);
+  return out.replace(/[ .,:;/-]+$/, '') + '...';
+}
+
+function activityWorkingState(task, provider, data = {}) {
+  const accent = provider === 'codex' ? CODEX_GREEN : ORANGE;
+  const activities = Array.isArray(data.activities) ? data.activities.slice(-4) : [];
+  const rows = activities.length ? activities : [
+    { kind: 'THINK', label: 'working through task', status: 'running' },
+  ];
+  const totalAgents = Math.max(0, Number(data.agents_total) || 0);
+  const doneAgents = Math.min(totalAgents, Math.max(0, Number(data.agents_done) || 0));
+
+  return {
+    delay: 0,
+    frames: [frameCanvas((g, w, h) => {
+      g.fillStyle = BG; g.fillRect(0, 0, w, h);
+      g.fillStyle = accent; g.fillRect(0, 0, 3, h);
+
+      if (provider === 'codex') drawCodexMark(g, 18, 18, 0, 0.34);
+      else {
+        g.textAlign = 'center'; g.fillStyle = accent;
+        g.font = 'bold 20px ui-monospace, monospace';
+        g.fillText('✳', 18, 24);
+      }
+      g.textAlign = 'left'; g.fillStyle = FG;
+      g.font = 'bold 10px ui-monospace, monospace';
+      g.fillText(provider === 'codex' ? 'CODEX' : 'CLAUDE', 34, 17);
+      g.textAlign = 'right'; g.fillStyle = accent;
+      g.font = 'bold 6.5px ui-monospace, monospace';
+      g.fillText(provider === 'codex' ? 'WORKING' : stableVerb(task).toUpperCase(), w - 6, 17);
+
+      g.textAlign = 'left'; g.fillStyle = DIM;
+      g.font = 'bold 7px ui-monospace, monospace';
+      g.fillText('TASK', 7, 39);
+      g.fillStyle = FG; g.font = '9px ui-monospace, monospace';
+      wrapText(g, task || 'Waiting for a task', w - 14, 3)
+        .forEach((line, i) => g.fillText(line, 7, 52 + i * 12));
+
+      g.strokeStyle = '#34312d'; g.lineWidth = 1;
+      g.beginPath(); g.moveTo(7, 88.5); g.lineTo(w - 7, 88.5); g.stroke();
+      g.fillStyle = DIM; g.font = 'bold 7px ui-monospace, monospace';
+      g.fillText('RECENT ACTIVITY', 7, 101);
+
+      rows.forEach((entry, i) => {
+        const y = 118 + i * 21;
+        const running = entry.status === 'running';
+        g.fillStyle = running ? accent : '#6fbf8f';
+        g.font = 'bold 9px ui-monospace, monospace';
+        g.fillText(running ? '●' : '✓', 7, y);
+        g.fillStyle = running ? accent : DIM;
+        g.font = 'bold 7px ui-monospace, monospace';
+        const kind = String(entry.kind || 'TOOL').toUpperCase();
+        g.fillText(kind, 19, y);
+        const labelX = 23 + g.measureText(kind).width;
+        g.fillStyle = FG; g.font = '8px ui-monospace, monospace';
+        g.fillText(clipText(g, entry.label || '', w - labelX - 6), labelX, y);
+      });
+
+      const doneTools = activities.filter(a => a.status !== 'running').length;
+      const runningTools = activities.filter(a => a.status === 'running').length;
+      const footer = totalAgents
+        ? `AGENTS ${totalAgents - doneAgents} ACTIVE · ${doneAgents} DONE`
+        : `TOOLS ${activities.length} · ${runningTools} ACTIVE · ${doneTools} DONE`;
+      g.fillStyle = '#24211e'; g.fillRect(7, h - 29, w - 14, 21);
+      g.strokeStyle = '#3b3732'; g.strokeRect(7.5, h - 28.5, w - 15, 20);
+      g.fillStyle = DIM; g.textAlign = 'center';
+      g.font = 'bold 7px ui-monospace, monospace';
+      g.fillText(footer, w / 2, h - 15);
+    })],
+  };
+}
+
+function claudeWorkingState(task) {
+  const verb = stableVerb(task);
   const frames = WORKING_GLYPHS.map((glyph, i) =>
     frameCanvas((g, w, h) =>
-      baseCard(g, w, h, ORANGE, glyph, 'Working' + '.'.repeat(i + 1), task, 'esc to interrupt')));
+      baseCard(g, w, h, ORANGE, glyph, verb + '.'.repeat(i + 1), task, '')));
   return { delay: 500, frames };
+}
+
+function codexWorkingState(task) {
+  const frames = [0, 1, 2].map(i => frameCanvas((g, w, h) => {
+    baseCard(g, w, h, CODEX_GREEN, '', 'CODEX' + '.'.repeat(i + 1), task, '');
+    drawCodexMark(g, w / 2, h * 0.22, i);
+  }));
+  return { delay: 500, frames };
+}
+
+function workingState(task, provider, data = {}, mode = 'activity') {
+  if (mode !== 'thinking') return activityWorkingState(task, provider, data);
+  return provider === 'codex' ? codexWorkingState(task) : claudeWorkingState(task);
 }
 
 const STATE_FRAMES = {
@@ -265,9 +406,9 @@ function setPending(frames, delay) {
   }
 }
 
-function renderState(state) {
+function renderState(state, provider = $('provider').value, data = {}, mode = 'activity') {
   currentState = state;
-  const { frames, delay } = STATE_FRAMES[state]($('task').value);
+  const { frames, delay } = STATE_FRAMES[state]($('task').value, provider, data, mode);
   setPending(frames, delay);
 }
 
@@ -417,18 +558,42 @@ async function push() {
   }
 }
 
-// ---------- auto mode: poll a local state server (Claude Code hooks write the file) ----------
+// ---------- auto mode: poll the local state server fed by Claude or Codex hooks ----------
 let lastApplied = '';
+
+function workingDisplayMode(state) {
+  const activities = Array.isArray(state.activities) ? state.activities : [];
+  if (activities.some(entry => entry.status === 'running')) return 'activity';
+  const quietSince = Number(state.last_event_ts || state.started_ts || state.activity_ts || 0) * 1000;
+  return quietSince && Date.now() - quietSince >= THINKING_IDLE_MS ? 'thinking' : 'activity';
+}
+
+function displayKey(state, provider, mode) {
+  const activities = Array.isArray(state.activities)
+    ? state.activities.map(({ kind, label, status }) => [kind, label, status])
+    : [];
+  return JSON.stringify([
+    provider, state.state, state.task || '', mode,
+    Number(state.agents_total) || 0, Number(state.agents_done) || 0,
+    activities,
+  ]);
+}
+
 async function pollLoop() {
   if (!$('autoPoll').checked) return;
   try {
     const r = await fetch('http://localhost:8765/state.json', { cache: 'no-store' });
     if (r.ok) {
       const s = await r.json();
-      const key = s.state + '|' + (s.task || '');
+      const provider = s.provider === 'codex' ? 'codex' : 'claude';
+      const mode = s.state === 'working' ? workingDisplayMode(s) : 'activity';
+      const key = displayKey(s, provider, mode);
       if (STATE_FRAMES[s.state] && key !== lastApplied) {
+        $('provider').value = provider;
         $('task').value = s.task || '';
-        renderState(s.state);
+        renderState(s.state, provider, s, mode);
+        if (s.state === 'working' && mode === 'thinking')
+          log('30s without active tools → animated thinking card');
         if (await push()) lastApplied = key;
       }
     }
@@ -460,6 +625,8 @@ $('imgFile').onchange = async e => {
 };
 $('task').value = localStorage.getItem('nd75task') || '';
 $('task').oninput = () => localStorage.setItem('nd75task', $('task').value);
+$('provider').value = localStorage.getItem('nd75provider') || 'claude';
+$('provider').onchange = () => { localStorage.setItem('nd75provider', $('provider').value); renderState(currentState); };
 $('rot').value = localStorage.getItem('nd75rot') || '0';
 $('rot').onchange = () => { localStorage.setItem('nd75rot', $('rot').value); renderState(currentState); };
 $('autoPoll').checked = localStorage.getItem('nd75auto') === '1';

@@ -1,17 +1,22 @@
 #!/usr/bin/env python3
-"""Write Claude's current state, live activity, and agent progress to state.json.
+"""Write Claude Code or Codex state, activity history, and progress to state.json.
 
-Called by Claude Code hooks (see ~/.claude/settings.json):
+Called by agent lifecycle hooks (see README.md):
   UserPromptSubmit  -> set_state.sh working     (prompt becomes the task line)
-  PreToolUse (*)    -> set_state.sh activity    (live "what Claude is doing" line)
+  Pre/PostToolUse   -> set_state.sh activity    (live "what the agent is doing")
+  PermissionRequest -> set_state.sh waiting
+  SubagentStart     -> set_state.sh agent_start
   SubagentStop      -> set_state.sh agent_done
-  Stop/Notification -> set_state.sh waiting
-  SessionEnd        -> set_state.sh bored
+  Stop              -> set_state.sh done
+  Notification      -> set_state.sh waiting     (Claude Code)
+  SessionEnd        -> set_state.sh bored       (Claude Code)
 
-The status page only reads {state, task}; the other fields are bookkeeping so
-later events can compose the task line (original prompt, agent counts, timestamps).
+The status page reads the prompt separately from a short structured activity
+history. Screen-flash coalescing happens in the browser, so hook events can be
+recorded immediately without causing one keyboard write per tool call.
 """
 
+import fcntl
 import json
 import os
 import re
@@ -20,20 +25,19 @@ import time
 from pathlib import Path
 
 VALID_STATES = {"working", "waiting", "done", "bored"}
-EVENTS = {"activity", "agent_done"}
+EVENTS = {"activity", "agent_start", "agent_done"}
 ROOT = Path(__file__).resolve().parent
 STATE_FILE = ROOT / "state.json"
+LOCK_FILE = ROOT / ".state.lock"
 
-# Min seconds between activity-driven task-line changes. Keeps flash writes bounded:
-# the page adds a 30 s push debounce on top and coalesces to the latest text.
-ACTIVITY_MIN_S = float(os.environ.get("ND75_ACTIVITY_MIN_S", "45"))
+MAX_ACTIVITIES = 4
 
 # Bookkeeping tools that aren't worth a flash write.
 SKIP_TOOLS = {"TodoWrite", "TaskCreate", "TaskUpdate", "TaskList", "TaskGet",
               "EnterPlanMode", "ExitPlanMode", "ToolSearch"}
 
 
-def clean_task(value, limit=60):
+def clean_task(value, limit=96):
     text = " ".join(str(value or "").split())
     if len(text) <= limit:
         return text
@@ -113,58 +117,158 @@ def load_state():
 
 
 def save_state(data):
-    tmp = STATE_FILE.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False) + "\n")
-    os.replace(tmp, STATE_FILE)
+    tmp = STATE_FILE.with_name(f".{STATE_FILE.name}.{os.getpid()}.tmp")
+    try:
+        tmp.write_text(json.dumps(data, ensure_ascii=False) + "\n")
+        os.replace(tmp, STATE_FILE)
+    finally:
+        try:
+            tmp.unlink()
+        except FileNotFoundError:
+            pass
 
 
-def activity_line(name, tool_input):
-    """One short human line for what a tool call is doing."""
+def same_session(data, payload):
+    """Do not let an older parallel session overwrite the active session."""
+    current = data.get("session_id")
+    incoming = payload.get("session_id")
+    return not (current and incoming and current != incoming)
+
+
+def detect_provider(payload):
+    configured = os.environ.get("ND75_PROVIDER", "").strip().lower()
+    if configured in {"claude", "codex"}:
+        return configured
+    model = str(payload.get("model") or "").lower()
+    if model.startswith(("gpt-", "o1", "o3", "o4")):
+        return "codex"
+    return "claude"
+
+
+def activity_parts(name, tool_input):
+    """Return a short (kind, label) pair for a tool call."""
     if not name or name in SKIP_TOOLS:
-        return ""
+        return None
+    if not isinstance(tool_input, dict):
+        tool_input = {}
     path = tool_input.get("file_path") or tool_input.get("notebook_path") or ""
     base = os.path.basename(str(path))
-    if name in {"Edit", "Write", "NotebookEdit"}:
-        return f"Editing {base}" if base else "Editing files"
+    if name in {"Edit", "Write", "NotebookEdit", "apply_patch"}:
+        return "EDIT", base or "files"
     if name == "Read":
-        return f"Reading {base}" if base else "Reading files"
-    if name == "Bash":
-        desc = tool_input.get("description") or tool_input.get("command") or ""
-        return clean_task(f"Running: {desc}", 48) if desc else "Running a command"
+        return "READ", base or "files"
+    if name == "Bash" or name.endswith("exec_command"):
+        desc = tool_input.get("description") or tool_input.get("cmd") or tool_input.get("command") or ""
+        return "RUN", clean_task(desc, 42) if desc else "command"
     if name in {"Grep", "Glob"}:
-        return "Searching the code"
+        return "SEARCH", "code"
     if name == "WebSearch":
-        return "Searching the web"
+        query = tool_input.get("query") or "web"
+        return "WEB", clean_task(query, 42)
     if name == "WebFetch":
-        return "Reading a webpage"
+        return "WEB", "reading page"
     if name == "Skill":
         skill = tool_input.get("skill") or ""
-        return clean_task(f"Skill: {skill}", 40) if skill else "Loading a skill"
+        return "SKILL", clean_task(skill, 36) if skill else "loading"
+    if name in {"Task", "Agent"}:
+        desc = tool_input.get("description") or tool_input.get("prompt") or "starting agent"
+        return "AGENT", clean_task(desc, 42)
     if name.startswith("mcp__"):
         server = name.split("__")[1] if "__" in name[5:] + "__" else name[5:]
         if "chrome" in server.lower():
-            return "Driving Chrome"
+            return "BROWSE", "Chrome"
         if "gmail" in server.lower():
-            return "Checking Gmail"
-        return clean_task("Using " + server.replace("_", " ").replace("-", " "), 40)
-    return clean_task(f"Using {name}", 40)
+            return "MAIL", "Gmail"
+        return "USE", clean_task(server.replace("_", " ").replace("-", " "), 36)
+
+    # Unified Codex wrappers can expose the outer tool name while putting the
+    # concrete operation in their source text. Keep these useful when present.
+    source = str(tool_input.get("source") or tool_input.get("code") or "")
+    if "apply_patch" in source:
+        return "EDIT", "files"
+    if "exec_command" in source:
+        return "RUN", "command"
+    if "web__run" in source:
+        return "WEB", "lookup"
+    return "TOOL", clean_task(name.replace("_", " "), 36)
 
 
-def compose_task(data):
-    """Fold agent progress + activity (or the prompt) into the displayed line."""
-    agent = ""
-    total = data.get("agents_total", 0)
-    if total:
-        done = data.get("agents_done", 0)
-        agent = f"Agent {done}/{total} done" if done else \
-            (f"{total} agents running" if total > 1 else "1 agent running")
-    detail = data.get("activity") or data.get("prompt") or ""
-    return clean_task(" — ".join(p for p in (agent, detail) if p))
+def activity_line(name, tool_input):
+    """Backward-compatible single-line description used by waiting cards."""
+    parts = activity_parts(name, tool_input)
+    return " ".join(parts) if parts else ""
+
+
+def event_time():
+    return time.time()
+
+
+def touch_event(data, now=None):
+    now = now or event_time()
+    data["last_event_ts"] = now
+    data["activity_ts"] = now
+    return now
+
+
+def mark_running_done(data, tool_id="", tool_name=""):
+    """Complete the newest matching row, or all stale rows as a fallback."""
+    activities = data.get("activities") or []
+    matched = False
+    if tool_id:
+        for entry in reversed(activities):
+            if entry.get("status") == "running" and entry.get("id") == tool_id:
+                entry["status"] = "done"
+                matched = True
+                break
+    if not matched and tool_name:
+        for entry in reversed(activities):
+            if entry.get("status") == "running" and entry.get("tool") == tool_name:
+                entry["status"] = "done"
+                matched = True
+                break
+    if not matched:
+        for entry in activities:
+            if entry.get("status") == "running":
+                entry["status"] = "done"
+
+
+def append_activity(data, name, tool_input, payload, status="running"):
+    parts = activity_parts(name, tool_input)
+    if not parts:
+        return False
+    kind, label = parts
+    tool_id = str(payload.get("tool_use_id") or payload.get("tool_call_id") or "")
+    activities = list(data.get("activities") or [])
+    entry = {"kind": kind, "label": label, "status": status,
+             "tool": name, "id": tool_id, "ts": event_time()}
+    if activities and all(activities[-1].get(k) == entry.get(k) for k in ("kind", "label", "status")):
+        activities[-1].update(entry)
+    else:
+        activities.append(entry)
+    data["activities"] = activities[-MAX_ACTIVITIES:]
+    data["activity"] = activity_line(name, tool_input)
+    return True
 
 
 def handle_event(event, payload):
     data = load_state()
     if data.get("state") not in {"working", "waiting"}:
+        return
+    if not same_session(data, payload):
+        return
+
+    if event == "agent_start":
+        if data.get("state") == "waiting":
+            data["state"] = "working"
+            data["activity"] = ""
+            data["activity_ts"] = 0
+        pending = data.get("pending_agent_starts", 0)
+        if pending:
+            data["pending_agent_starts"] = pending - 1
+        else:
+            data["agents_total"] = data.get("agents_total", 0) + 1
+        touch_event(data)
+        save_state(data)
         return
 
     # Asking the user a question IS the waiting state — show the question itself
@@ -174,7 +278,10 @@ def handle_event(event, payload):
         questions = (payload.get("tool_input") or {}).get("questions") or [{}]
         question = clean_task(questions[0].get("question"))
         save_state({"state": "waiting", "task": question or data.get("prompt", ""),
-                    "prompt": data.get("prompt", "")})
+                    "prompt": data.get("prompt", ""),
+                    "provider": data.get("provider", "claude"),
+                    "session_id": data.get("session_id"),
+                    "turn_id": payload.get("turn_id") or data.get("turn_id")})
         return
 
     # Any other tool call while "waiting" means the question got answered
@@ -183,13 +290,22 @@ def handle_event(event, payload):
             return
         data = {"state": "working", "task": data.get("prompt", ""),
                 "prompt": data.get("prompt", ""),
-                "agents_total": 0, "agents_done": 0, "activity": "", "activity_ts": 0}
+                "provider": data.get("provider", "claude"),
+                "session_id": data.get("session_id"),
+                "turn_id": payload.get("turn_id") or data.get("turn_id"),
+                "agents_total": 0, "agents_done": 0, "pending_agent_starts": 0,
+                "activity": "", "activity_ts": 0, "activities": [],
+                "started_ts": event_time(), "last_event_ts": event_time()}
 
     if event == "agent_done":
         data["agents_done"] = data.get("agents_done", 0) + 1
         if data["agents_done"] > data.get("agents_total", 0):
             data["agents_total"] = data["agents_done"]
-        data["task"] = compose_task(data)
+        for entry in reversed(data.get("activities") or []):
+            if entry.get("kind") == "AGENT" and entry.get("status") == "running":
+                entry["status"] = "done"
+                break
+        touch_event(data)
         save_state(data)
         return
 
@@ -197,26 +313,33 @@ def handle_event(event, payload):
     if payload.get("agent_id"):
         return
     name = payload.get("tool_name") or ""
-    if name in {"Task", "Agent"}:
-        data["agents_total"] = data.get("agents_total", 0) + 1
-        data["task"] = compose_task(data)
+    tool_input = payload.get("tool_input") or {}
+    event_name = str(payload.get("hook_event_name") or "")
+    is_post = event_name.startswith("PostToolUse")
+    tool_id = str(payload.get("tool_use_id") or payload.get("tool_call_id") or "")
+
+    if name in SKIP_TOOLS or not name:
+        return
+
+    if is_post:
+        mark_running_done(data, tool_id, name)
+        touch_event(data)
         save_state(data)
         return
-    line = activity_line(name, payload.get("tool_input") or {})
-    if not line or line == data.get("activity"):
+
+    # Claude may not emit PostToolUse, so a new main-agent tool safely closes
+    # the previous row before becoming the active one.
+    mark_running_done(data)
+    if name in {"Task", "Agent"}:
+        data["agents_total"] = data.get("agents_total", 0) + 1
+        data["pending_agent_starts"] = data.get("pending_agent_starts", 0) + 1
+    if not append_activity(data, name, tool_input, payload):
         return
-    if time.time() - data.get("activity_ts", 0) < ACTIVITY_MIN_S:
-        return
-    data["activity"] = line
-    data["activity_ts"] = time.time()
-    data["task"] = compose_task(data)
+    touch_event(data)
     save_state(data)
 
 
-def main():
-    arg = sys.argv[1] if len(sys.argv) > 1 else "working"
-    payload = read_payload()
-
+def process(arg, payload, explicit_task=""):
     if arg in EVENTS:
         handle_event(arg, payload)
         return
@@ -228,30 +351,56 @@ def main():
     if payload.get("hook_event_name") == "Stop" and payload.get("stop_hook_active"):
         return
 
-    explicit_task = sys.argv[2] if len(sys.argv) > 2 else ""
     prev = load_state()
 
     if arg == "working":
         prompt = payload.get("prompt") or payload.get("user_prompt")
         task = clean_task(explicit_task or prompt) or prev.get("prompt") or read_current_task()
+        now = event_time()
         save_state({"state": "working", "task": task, "prompt": task,
-                    "agents_total": 0, "agents_done": 0, "activity": "", "activity_ts": 0})
+                    "provider": detect_provider(payload),
+                    "session_id": payload.get("session_id"),
+                    "turn_id": payload.get("turn_id"),
+                    "agents_total": 0, "agents_done": 0, "pending_agent_starts": 0,
+                    "activity": "", "activity_ts": 0, "activities": [],
+                    "started_ts": now, "last_event_ts": now})
+        return
+
+    if not same_session(prev, payload):
         return
 
     if arg == "waiting":
-        # NEEDS YOU: show what Claude is asking for (Notification message)
+        # NEEDS YOU: Claude sends message; Codex sends an approval description.
         message = clean_task(strip_markdown(str(payload.get("message") or "")))
-        task = clean_task(explicit_task) or message or prev.get("prompt") or prev.get("task") or ""
+        tool_input = payload.get("tool_input") or {}
+        description = clean_task(strip_markdown(str(tool_input.get("description") or "")))
+        if payload.get("hook_event_name") == "PermissionRequest" and not description:
+            activity = activity_line(payload.get("tool_name") or "", tool_input)
+            description = clean_task(f"Approval needed — {activity}" if activity else "Approval needed")
+        task = clean_task(explicit_task) or message or description or prev.get("prompt") or prev.get("task") or ""
     elif arg == "done":
-        # DONE: show the start of Claude's recap from the session transcript
-        recap = last_assistant_text(payload.get("transcript_path"))
+        # Codex supplies the final message directly; Claude falls back to its transcript.
+        recap = clean_task(strip_markdown(str(payload.get("last_assistant_message") or "")))
+        recap = recap or last_assistant_text(payload.get("transcript_path"))
         task = clean_task(explicit_task) or recap or prev.get("prompt") or prev.get("task") or ""
     else:  # bored
         # SessionEnd from one session must not clobber another session mid-turn
         if prev.get("state") == "working":
             return
         task = ""  # page shows "feed me a task"
-    save_state({"state": arg, "task": task, "prompt": prev.get("prompt", "")})
+    save_state({"state": arg, "task": task, "prompt": prev.get("prompt", ""),
+                "provider": prev.get("provider", detect_provider(payload)),
+                "session_id": payload.get("session_id") or prev.get("session_id"),
+                "turn_id": payload.get("turn_id") or prev.get("turn_id")})
+
+
+def main():
+    arg = sys.argv[1] if len(sys.argv) > 1 else "working"
+    explicit_task = sys.argv[2] if len(sys.argv) > 2 else ""
+    payload = read_payload()
+    with LOCK_FILE.open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        process(arg, payload, explicit_task)
 
 
 if __name__ == "__main__":

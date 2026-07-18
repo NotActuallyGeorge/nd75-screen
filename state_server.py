@@ -2,8 +2,8 @@
 """Serves state.json on 127.0.0.1:8765 with CORS for the ND75 status page.
 
 The page (nd75-status.html, "Auto" checkbox) polls http://localhost:8765/state.json
-every 5s; Claude Code hooks write the file via set_state.sh. Exits silently if the
-port is already taken (cron keepalive calls this every minute).
+every 5s; Claude Code or Codex hooks write the file via set_state.sh. Exits
+silently if the port is already taken (cron keepalive calls this every minute).
 """
 import errno
 import http.server

@@ -59,8 +59,8 @@ chunk ACK — flash-write pacing — ~3 s total for a single frame). Screen-inte
 
 ## Flash-wear policy (design decision)
 
-Only write on **state/task-line changes**, debounced ≥10 s page-side, with activity-line
-changes additionally throttled to one per 45 s producer-side (`ND75_ACTIVITY_MIN_S`).
-Heavy-use worst case ≈ a few hundred writes/day — roughly a year of headroom at a
-conservative 100k flash cycles; raise the throttles if the screen ever degrades.
-Never poll-refresh on a timer.
+Only write when visible card content or display mode changes, debounced ≥15 s
+page-side. Hook events may update the local JSON immediately; the browser
+coalesces them into the newest one-frame activity snapshot. A Working turn may
+make one additional three-frame write after 30 seconds without an active tool
+or other meaningful event. Never repeatedly poll-refresh an unchanged card.
